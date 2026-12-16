@@ -8,6 +8,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.runtime.mutableStateOf
+import java.io.File
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -71,10 +76,53 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val crashFile = File(filesDir, "crash.txt")
+        val last: String? = try {
+            if (crashFile.exists()) crashFile.readText() else null
+        } catch (_: Throwable) {
+            null
+        }
+        Thread.setDefaultUncaughtExceptionHandler { _, e ->
+            try {
+                crashFile.writeText(android.util.Log.getStackTraceString(e))
+            } catch (_: Throwable) {
+            }
+            android.os.Process.killProcess(android.os.Process.myPid())
+            System.exit(10)
+        }
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                Surface(Modifier.fillMaxSize()) { App() }
+                Surface(Modifier.fillMaxSize()) {
+                    var showCrash by remember { mutableStateOf(last != null) }
+                    if (showCrash && last != null) {
+                        CrashScreen(last) {
+                            crashFile.delete()
+                            showCrash = false
+                        }
+                    } else {
+                        App()
+                    }
+                }
             }
+        }
+    }
+}
+
+@Composable
+fun CrashScreen(text: String, onContinue: () -> Unit) {
+    val clip = LocalClipboardManager.current
+    Column(
+        Modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text("App vừa bị lỗi ở lần chạy trước", style = MaterialTheme.typography.titleMedium)
+        Text("Bấm \"Sao chép lỗi\" rồi gửi nội dung cho người hỗ trợ.", style = MaterialTheme.typography.bodySmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { clip.setText(AnnotatedString(text)) }) { Text("Sao chép lỗi") }
+            OutlinedButton(onClick = onContinue) { Text("Thử mở app") }
+        }
+        SelectionContainer(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+            Text(text.take(6000), style = MaterialTheme.typography.bodySmall)
         }
     }
 }

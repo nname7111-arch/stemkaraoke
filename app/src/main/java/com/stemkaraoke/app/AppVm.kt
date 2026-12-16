@@ -59,13 +59,17 @@ class AppVm(private val app: Application) : AndroidViewModel(app) {
     private var pVocal: MediaPlayer? = null
 
     init {
-        refreshModels()
+        try {
+            refreshModels()
+        } catch (e: Throwable) {
+            status = "Lỗi khởi động: ${e.message}"
+        }
         viewModelScope.launch {
             while (true) {
                 if (playing) {
                     try {
                         pInstr?.let { position = it.currentPosition / 1000.0 }
-                    } catch (_: Exception) {
+                    } catch (_: Throwable) {
                     }
                 }
                 delay(40)
@@ -253,24 +257,28 @@ class AppVm(private val app: Application) : AndroidViewModel(app) {
 
     fun refreshModels() {
         viewModelScope.launch(Dispatchers.IO) {
-            val cache = File(app.filesDir, "models.json")
             try {
-                if (BuildConfig.REPO_SLUG.isEmpty()) throw Exception("APK build thiếu tên repo")
-                status = "Đang lấy danh sách mô hình AI..."
-                val txt = Api.text(releaseUrl("models.json"))
-                cache.writeText(txt)
-                models = parseModels(txt)
-                status = "Có ${models.size} mô hình AI"
-            } catch (e: Exception) {
-                if (cache.exists()) {
-                    models = parseModels(cache.readText())
-                    status = "Không có mạng, dùng danh sách đã lưu"
-                } else {
-                    status = "Chưa lấy được danh sách mô hình: ${e.message}. " +
-                        "Hãy chắc chắn repo là Public và Actions đã chạy xong."
+                val cache = File(app.filesDir, "models.json")
+                try {
+                    if (BuildConfig.REPO_SLUG.isEmpty()) throw Exception("APK build thiếu tên repo")
+                    status = "Đang lấy danh sách mô hình AI..."
+                    val txt = Api.text(releaseUrl("models.json"))
+                    models = parseModels(txt)
+                    cache.writeText(txt)
+                    status = "Có ${models.size} mô hình AI"
+                } catch (e: Exception) {
+                    if (cache.exists()) {
+                        models = parseModels(cache.readText())
+                        status = "Không lấy được danh sách mới, dùng danh sách đã lưu"
+                    } else {
+                        status = "Chưa lấy được danh sách mô hình: ${e.message}. " +
+                            "Hãy chắc chắn repo là Public, Actions đã chạy xong và máy có mạng."
+                    }
                 }
+                updateInstalled()
+            } catch (e: Throwable) {
+                status = "Lỗi: ${e.message}"
             }
-            updateInstalled()
         }
     }
 
