@@ -1,0 +1,11 @@
+[
+  {"slug": "vi250", "hf": "nguyenvulebinh/wav2vec2-base-vietnamese-250h",
+   "name": "Tiếng Việt - Base 250h (khuyên dùng)",
+   "note": "Nhẹ, nhanh. Giấy phép phi thương mại (CC BY-NC 4.0)."},
+  {"slug": "vi160", "hf": "khanhld/wav2vec2-base-vietnamese-160h",
+   "name": "Tiếng Việt - Base 160h",
+   "note": "Mô hình tiếng Việt thứ hai để so sánh. Kiểm tra giấy phép trên trang mô hình."},
+  {"slug": "en960", "hf": "facebook/wav2vec2-base-960h",
+   "name": "Tiếng Anh - Base 960h",
+   "note": "Dùng cho bài hát tiếng Anh."}
+]
