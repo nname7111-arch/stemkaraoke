@@ -1,0 +1,87 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      reconvert:
+        description: "Chuyển lại mô hình AI (true/false)"
+        default: "false"
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Giải nén mã nguồn (nếu có file zip)
+        run: |
+          if [ -f StemKaraoke-android.zip ]; then
+            unzip -o StemKaraoke-android.zip
+            rm StemKaraoke-android.zip
+            git config user.name "github-actions"
+            git config user.email "actions@github.com"
+            git add -A
+            git commit -m "Cập nhật mã nguồn StemKaraoke 1.0" || true
+            git push || true
+          fi
+
+      - name: Mô hình AI đã có chưa?
+        id: chk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view models >/dev/null 2>&1 && [ "${{ github.event.inputs.reconvert }}" != "true" ]; then
+            echo "need=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "need=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-python@v5
+        if: steps.chk.outputs.need == 'true'
+        with:
+          python-version: "3.11"
+
+      - name: Chuyển mô hình sang ONNX (khoảng 10 phút, chỉ làm một lần)
+        if: steps.chk.outputs.need == 'true'
+        run: |
+          pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install "transformers==4.46.3" "numpy<2" onnx onnxruntime
+          python tools/convert_models.py
+
+      - name: Đưa mô hình lên Releases
+        if: steps.chk.outputs.need == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: models
+          name: Mô hình AI (app tự tải)
+          body: Các mô hình ONNX cho app StemKaraoke. Đừng xóa release này.
+          make_latest: "false"
+          files: out/*
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon --stacktrace -PrepoSlug=${{ github.repository }}
+
+      - name: Đổi tên APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk StemKaraoke-1.0.apk
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0-build${{ github.run_number }}
+          name: StemKaraoke 1.0 (build ${{ github.run_number }})
+          make_latest: "true"
+          files: StemKaraoke-1.0.apk
