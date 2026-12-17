@@ -7,6 +7,8 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
@@ -26,6 +28,12 @@ import java.io.File
 
 class AppVm(private val app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("stemkaraoke", 0)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** Mọi thay đổi trạng thái giao diện phải chạy trên luồng chính. */
+    private fun ui(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)
+    }
 
     // ---- dữ liệu
     var models by mutableStateOf<List<ModelInfo>>(emptyList())
@@ -256,19 +264,20 @@ class AppVm(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun refreshModels() {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch {
             try {
                 val cache = File(app.filesDir, "models.json")
                 try {
                     if (BuildConfig.REPO_SLUG.isEmpty()) throw Exception("APK build thiếu tên repo")
                     status = "Đang lấy danh sách mô hình AI..."
-                    val txt = Api.text(releaseUrl("models.json"))
+                    val txt = withContext(Dispatchers.IO) { Api.text(releaseUrl("models.json")) }
                     models = parseModels(txt)
-                    cache.writeText(txt)
+                    withContext(Dispatchers.IO) { cache.writeText(txt) }
                     status = "Có ${models.size} mô hình AI"
                 } catch (e: Exception) {
-                    if (cache.exists()) {
-                        models = parseModels(cache.readText())
+                    val saved = withContext(Dispatchers.IO) { if (cache.exists()) cache.readText() else null }
+                    if (saved != null) {
+                        models = parseModels(saved)
                         status = "Không lấy được danh sách mới, dùng danh sách đã lưu"
                     } else {
                         status = "Chưa lấy được danh sách mô hình: ${e.message}. " +
@@ -288,26 +297,34 @@ class AppVm(private val app: Application) : AndroidViewModel(app) {
         updateInstalled()
     }
 
+    /** Chạy trên luồng nền; cập nhật giao diện qua ui{}. */
     private fun downloadModel(m: ModelInfo) {
         for ((i, name) in listOf(m.vocab, m.onnx).withIndex()) {
             val dest = File(modelsDir, name)
             if (dest.exists()) continue
             val part = File(modelsDir, "$name.part")
-            status = "Đang tải ${m.name} (${m.sizeMB}MB)..."
-            Api.download(releaseUrl(name), part) { p -> progress = if (i == 0) p * 0.02f else p }
+            ui { status = "Đang tải ${m.name} (${m.sizeMB}MB)..." }
+            var lastPct = -1
+            Api.download(releaseUrl(name), part) { p ->
+                val pct = (p * 100).toInt()
+                if (pct != lastPct) {
+                    lastPct = pct
+                    ui { progress = if (i == 0) p * 0.02f else p }
+                }
+            }
             part.renameTo(dest)
         }
     }
 
     fun downloadOnly(m: ModelInfo) {
         if (busy) return
-        modelId = m.id
-        viewModelScope.launch(Dispatchers.IO) {
+        selectModel(m)
+        viewModelScope.launch {
             busy = true
             try {
-                downloadModel(m)
+                withContext(Dispatchers.IO) { downloadModel(m) }
                 status = "Đã tải xong: ${m.name}"
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 status = "Lỗi tải mô hình: ${e.message}"
             }
             busy = false
@@ -334,7 +351,8 @@ class AppVm(private val app: Application) : AndroidViewModel(app) {
             return
         }
         prefs.edit().putString("model", m.id).apply()
-        viewModelScope.launch(Dispatchers.Default) {
+        val lyr = lyrics
+        viewModelScope.launch {
             busy = true
             progress = null
             try {
@@ -343,9 +361,15 @@ class AppVm(private val app: Application) : AndroidViewModel(app) {
                     updateInstalled()
                 }
                 progress = 0f
-                val out = Aligner.align(File(modelsDir, m.onnx), File(modelsDir, m.vocab), v.path, lyrics) { p, msg ->
-                    progress = p
-                    status = msg
+                val onnx = File(modelsDir, m.onnx)
+                val vocab = File(modelsDir, m.vocab)
+                val out = withContext(Dispatchers.Default) {
+                    Aligner.align(onnx, vocab, v.path, lyr) { p, msg ->
+                        ui {
+                            progress = p
+                            status = msg
+                        }
+                    }
                 }
                 lines = out
                 selected = -1
@@ -371,14 +395,19 @@ class AppVm(private val app: Application) : AndroidViewModel(app) {
             return
         }
         stopAll()
-        viewModelScope.launch(Dispatchers.Default) {
+        val ls = lines
+        val bg = if (needBg) bgFile else null
+        val isVid = bgIsVideo
+        val name = baseName() + "_karaoke.mp4"
+        viewModelScope.launch {
             busy = true
             progress = 0f
             status = "Đang dựng video trên máy... (giữ màn hình sáng, đừng thoát app)"
             try {
                 val out = File(app.cacheDir, "out.mp4")
-                Exporter(lines, s, ins, if (needBg) bgFile else null, bgIsVideo).export(out) { p -> progress = p }
-                val name = baseName() + "_karaoke.mp4"
+                withContext(Dispatchers.Default) {
+                    Exporter(ls, s, ins, bg, isVid).export(out) { p -> ui { progress = p } }
+                }
                 status = "Đang lưu video..."
                 withContext(Dispatchers.IO) {
                     saveMedia(out, name, "video/mp4", MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "Movies/StemKaraoke")
@@ -397,14 +426,17 @@ class AppVm(private val app: Application) : AndroidViewModel(app) {
             status = "Chưa có lời đã khớp"
             return
         }
-        viewModelScope.launch(Dispatchers.IO) {
+        val txt = toLrc(lines)
+        val name = baseName() + ".lrc"
+        viewModelScope.launch {
             try {
-                val f = File(app.cacheDir, "lyrics.lrc")
-                f.writeText(toLrc(lines))
-                val name = baseName() + ".lrc"
-                saveMedia(f, name, "application/octet-stream", MediaStore.Downloads.EXTERNAL_CONTENT_URI, "Download/StemKaraoke")
+                withContext(Dispatchers.IO) {
+                    val f = File(app.cacheDir, "lyrics.lrc")
+                    f.writeText(txt)
+                    saveMedia(f, name, "application/octet-stream", MediaStore.Downloads.EXTERNAL_CONTENT_URI, "Download/StemKaraoke")
+                }
                 status = "Đã lưu: Download/StemKaraoke/$name"
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 status = "Lỗi: ${e.message}"
             }
         }
