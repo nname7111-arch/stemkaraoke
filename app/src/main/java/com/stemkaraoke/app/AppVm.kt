@@ -59,12 +59,21 @@ class AppVm(private val app: Application) : AndroidViewModel(app) {
     var position by mutableDoubleStateOf(0.0)
     var duration by mutableDoubleStateOf(1.0)
     var vocalVol by mutableFloatStateOf(0.6f)
+    var instrVol by mutableFloatStateOf(1f)
+
+    // ---- chỉnh chữ trên timeline
+    var viewStart by mutableDoubleStateOf(0.0)
+    var selWord by mutableIntStateOf(-1)
+    var peaks by mutableStateOf<FloatArray?>(null)
+    var canUndo by mutableStateOf(false)
+    private val undoStack = ArrayList<List<KLine>>()
 
     private var instrFile: File? = null
     private var vocalFile: File? = null
     private var bgFile: File? = null
     private var pInstr: MediaPlayer? = null
     private var pVocal: MediaPlayer? = null
+    private val master: MediaPlayer? get() = pInstr ?: pVocal
 
     init {
         try {
@@ -76,7 +85,7 @@ class AppVm(private val app: Application) : AndroidViewModel(app) {
             while (true) {
                 if (playing) {
                     try {
-                        pInstr?.let { position = it.currentPosition / 1000.0 }
+                        master?.let { position = it.currentPosition / 1000.0 }
                     } catch (_: Throwable) {
                     }
                 }
@@ -112,6 +121,26 @@ class AppVm(private val app: Application) : AndroidViewModel(app) {
             prepare()
         }
 
+    private fun attachEnd(p: MediaPlayer) {
+        p.setOnCompletionListener {
+            playing = false
+            try {
+                pInstr?.pause()
+                pVocal?.pause()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun applyVolumes() {
+        val vv = if (pInstr == null) 1f else vocalVol
+        try {
+            pVocal?.setVolume(vv, vv)
+            pInstr?.setVolume(instrVol, instrVol)
+        } catch (_: Throwable) {
+        }
+    }
+
     fun pickInstr(uri: Uri) {
         viewModelScope.launch {
             try {
@@ -119,15 +148,14 @@ class AppVm(private val app: Application) : AndroidViewModel(app) {
                 stopAll()
                 pInstr?.release()
                 val p = makePlayer(f)
-                p.setOnCompletionListener {
-                    playing = false
-                    pVocal?.pause()
-                }
+                pVocal?.setOnCompletionListener(null)
+                attachEnd(p)
                 pInstr = p
                 instrFile = f
                 instrName = name
                 duration = maxOf(1.0, p.duration / 1000.0)
                 position = 0.0
+                applyVolumes()
                 status = "Đã chọn instrumental"
             } catch (e: Exception) {
                 status = "Không đọc được file nhạc: ${e.message}"
@@ -142,15 +170,47 @@ class AppVm(private val app: Application) : AndroidViewModel(app) {
                 stopAll()
                 pVocal?.release()
                 val p = makePlayer(f)
-                p.setVolume(vocalVol, vocalVol)
                 pVocal = p
                 vocalFile = f
                 vocalName = name
-                status = "Đã chọn vocal"
+                if (pInstr == null) {
+                    attachEnd(p)
+                    duration = maxOf(1.0, p.duration / 1000.0)
+                    position = 0.0
+                }
+                applyVolumes()
+                status = if (pInstr == null) "Đã chọn vocal (chưa có instrumental, sẽ nghe bằng vocal)" else "Đã chọn vocal"
+                peaks = null
+                peaks = withContext(Dispatchers.IO) {
+                    try {
+                        computePeaks(f.path)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                }
             } catch (e: Exception) {
                 status = "Không đọc được file vocal: ${e.message}"
             }
         }
+    }
+
+    /** Đường sóng âm của vocal: 100 điểm mỗi giây, đã chuẩn hóa 0..1. */
+    private fun computePeaks(path: String): FloatArray {
+        val mono = AudioDec.to16kMono(AudioDec.decode(path))
+        val n = mono.size / 160
+        val out = FloatArray(n)
+        var mx = 1e-6f
+        for (i in 0 until n) {
+            var m = 0f
+            for (k in 0 until 160) {
+                val a = Math.abs(mono[i * 160 + k])
+                if (a > m) m = a
+            }
+            out[i] = m
+            if (m > mx) mx = m
+        }
+        for (i in out.indices) out[i] = Math.sqrt((out[i] / mx).toDouble()).toFloat()
+        return out
     }
 
     fun pickBg(uri: Uri) {
@@ -205,41 +265,191 @@ class AppVm(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun togglePlay() {
-        val a = pInstr ?: return
-        if (playing) {
-            stopAll()
-        } else {
-            if (a.currentPosition >= a.duration - 100) seek(0.0)
-            a.start()
-            pVocal?.start()
-            playing = true
+        val a = master
+        if (a == null) {
+            status = "Chưa chọn file nhạc để phát. Hãy chọn instrumental hoặc vocal ở tab Nhập liệu."
+            return
+        }
+        try {
+            if (playing) {
+                stopAll()
+            } else {
+                if (a.currentPosition >= a.duration - 100) seek(0.0)
+                pInstr?.start()
+                pVocal?.start()
+                playing = true
+            }
+        } catch (e: Throwable) {
+            playing = false
+            status = "Không phát được: ${e.message}"
         }
     }
 
     fun seek(sec: Double) {
         val ms = (sec * 1000).toInt().coerceIn(0, (duration * 1000).toInt())
-        pInstr?.seekTo(ms)
-        pVocal?.seekTo(ms)
-        position = sec
+        try {
+            pInstr?.seekTo(ms)
+            pVocal?.seekTo(ms)
+        } catch (_: Throwable) {
+        }
+        position = ms / 1000.0
+    }
+
+    fun playFrom(sec: Double) {
+        seek(maxOf(0.0, sec))
+        if (!playing) togglePlay()
     }
 
     fun setVocalVolume(v: Float) {
         vocalVol = v
-        pVocal?.setVolume(v, v)
+        applyVolumes()
+    }
+
+    fun setInstrVolume(v: Float) {
+        instrVol = v
+        applyVolumes()
     }
 
     // ------------------------------------------------------------ chỉnh thời gian
+    fun pushUndo() {
+        undoStack.add(lines)
+        if (undoStack.size > 40) undoStack.removeAt(0)
+        canUndo = true
+    }
+
+    fun undo() {
+        if (undoStack.isEmpty()) return
+        lines = undoStack.removeAt(undoStack.size - 1)
+        canUndo = undoStack.isNotEmpty()
+        if (selected !in lines.indices) {
+            selected = -1
+            selWord = -1
+        }
+    }
+
     fun shiftLine(i: Int, d: Double) {
         if (i !in lines.indices) return
+        pushUndo()
         lines = lines.toMutableList().also { it[i] = it[i].shift(d) }
     }
 
     fun shiftAll(d: Double) {
+        pushUndo()
         lines = lines.map { it.shift(d) }
     }
 
     fun setLineStartNow(i: Int) {
         if (i in lines.indices) shiftLine(i, position - lines[i].start)
+    }
+
+    private fun setWord(l: Int, w: Int, s: Double, e: Double) {
+        val ln = lines[l]
+        val nw = ln.words.toMutableList()
+        nw[w] = KWord(ln.words[w].text, s, e)
+        lines = lines.toMutableList().also { it[l] = KLine(nw) }
+    }
+
+    private fun prevOf(l: Int, w: Int): Pair<Int, Int>? =
+        if (w > 0) l to w - 1 else if (l > 0) (l - 1) to lines[l - 1].words.lastIndex else null
+
+    private fun nextOf(l: Int, w: Int): Pair<Int, Int>? =
+        if (w < lines[l].words.lastIndex) l to w + 1 else if (l < lines.lastIndex) (l + 1) to 0 else null
+
+    /** mode: 0 = dời cả chữ, 1 = kéo mép trái, 2 = kéo mép phải. Mép đang dính chữ bên cạnh thì kéo theo. */
+    fun dragWord(l: Int, w: Int, mode: Int, dt: Double) {
+        if (l !in lines.indices || w !in lines[l].words.indices) return
+        val cur = lines[l].words[w]
+        val minLen = 0.03
+        when (mode) {
+            0 -> {
+                val len = cur.end - cur.start
+                val s = maxOf(0.0, cur.start + dt)
+                setWord(l, w, s, s + len)
+            }
+            1 -> {
+                val p = prevOf(l, w)
+                val pw = p?.let { lines[it.first].words[it.second] }
+                val touch = pw != null && Math.abs(pw.end - cur.start) < 0.06
+                var ns = cur.start + dt
+                if (touch) ns = maxOf(ns, pw!!.start + minLen)
+                ns = minOf(maxOf(0.0, ns), cur.end - minLen)
+                setWord(l, w, ns, cur.end)
+                if (touch) setWord(p!!.first, p.second, pw!!.start, ns)
+            }
+            else -> {
+                val n = nextOf(l, w)
+                val nw = n?.let { lines[it.first].words[it.second] }
+                val touch = nw != null && Math.abs(nw.start - cur.end) < 0.06
+                var ne = cur.end + dt
+                if (touch) ne = minOf(ne, nw!!.end - minLen)
+                ne = maxOf(ne, cur.start + minLen)
+                setWord(l, w, cur.start, ne)
+                if (touch) setWord(n!!.first, n.second, ne, nw!!.end)
+            }
+        }
+    }
+
+    /** Nhích đầu/cuối chữ theo giây (dùng cho nút ±10ms). */
+    fun nudgeWord(l: Int, w: Int, ds: Double, de: Double) {
+        if (l !in lines.indices || w !in lines[l].words.indices) return
+        pushUndo()
+        val cur = lines[l].words[w]
+        val s = maxOf(0.0, cur.start + ds)
+        val e = maxOf(s + 0.03, cur.end + de)
+        setWord(l, w, s, e)
+    }
+
+    fun selectWordStep(dir: Int) {
+        if (lines.isEmpty()) return
+        var l = if (selected in lines.indices) selected else 0
+        var w = if (selWord >= 0) selWord else -1
+        if (dir > 0) {
+            if (w + 1 <= lines[l].words.lastIndex) w++
+            else if (l < lines.lastIndex) { l++; w = 0 }
+        } else {
+            if (w - 1 >= 0) w--
+            else if (l > 0) { l--; w = lines[l].words.lastIndex }
+            else w = 0
+        }
+        selected = l
+        selWord = maxOf(0, w)
+        val wd = lines[l].words[selWord]
+        if (wd.start < viewStart || wd.start > viewStart + 6) viewStart = maxOf(0.0, wd.start - 1.0)
+    }
+
+    /** Thay toàn bộ lời bằng lời mới có đúng số dòng. Trả về thông báo lỗi, hoặc null nếu thành công. */
+    fun replaceLyrics(text: String): String? {
+        val newLines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        if (lines.isEmpty()) return "Chưa có lời đã khớp để thay."
+        if (newLines.size != lines.size) {
+            return "Số dòng không khớp: lời mới có ${newLines.size} dòng, lời hiện tại có ${lines.size} dòng."
+        }
+        pushUndo()
+        lines = lines.mapIndexed { i, old ->
+            val ws = newLines[i].split(Regex("\\s+")).filter { it.isNotEmpty() }
+            if (ws.size == old.words.size) {
+                KLine(old.words.mapIndexed { k, w -> KWord(ws[k], w.start, w.end) })
+            } else {
+                redistribute(ws, old.start, maxOf(old.end, old.start + 0.3 * ws.size))
+            }
+        }
+        lyrics = newLines.joinToString("\n")
+        selected = -1
+        selWord = -1
+        return null
+    }
+
+    private fun redistribute(ws: List<String>, s: Double, e: Double): KLine {
+        val weights = ws.map { maxOf(1, it.length).toDouble() }
+        val total = weights.sum()
+        var t = s
+        val out = ArrayList<KWord>()
+        for ((i, w) in ws.withIndex()) {
+            val len = (e - s) * weights[i] / total
+            out.add(KWord(w, t, t + len))
+            t += len
+        }
+        return KLine(out)
     }
 
     // ------------------------------------------------------------ mô hình AI

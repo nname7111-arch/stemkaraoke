@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalMaterial3Api::class)
+@file:OptIn(ExperimentalMaterial3Api::class, androidx.compose.ui.text.ExperimentalTextApi::class)
 
 package com.stemkaraoke.app
 
@@ -8,6 +8,25 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.height
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ScrollableTabRow
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.Dp
+import kotlin.math.ceil
+import kotlin.math.floor
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
@@ -130,14 +149,14 @@ fun CrashScreen(text: String, onContinue: () -> Unit) {
 @Composable
 fun App(vm: AppVm = viewModel()) {
     var tab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("Nhập liệu", "Xem trước", "Kiểu chữ", "Xuất")
+    val tabs = listOf("Nhập liệu", "Xem trước", "Chỉnh chữ", "Kiểu chữ", "Xuất")
     Column(Modifier.fillMaxSize()) {
         Text(
             "StemKaraoke 1.0",
             style = MaterialTheme.typography.titleLarge,
             modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 8.dp),
         )
-        TabRow(selectedTabIndex = tab) {
+        ScrollableTabRow(selectedTabIndex = tab, edgePadding = 8.dp) {
             tabs.forEachIndexed { i, t ->
                 Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t) })
             }
@@ -146,7 +165,8 @@ fun App(vm: AppVm = viewModel()) {
             when (tab) {
                 0 -> InputTab(vm)
                 1 -> PreviewTab(vm)
-                2 -> StyleTab(vm)
+                2 -> TimelineTab(vm)
+                3 -> StyleTab(vm)
                 else -> ExportTab(vm)
             }
         }
@@ -306,39 +326,98 @@ fun KaraokePreview(vm: AppVm) {
 
 // ============================================================ TAB 2
 @Composable
+fun Transport(vm: AppVm) {
+    Row(
+        Modifier.padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Button(onClick = { vm.togglePlay() }) { Text(if (vm.playing) "⏸" else "▶") }
+        Slider(
+            value = vm.position.toFloat().coerceIn(0f, vm.duration.toFloat().coerceAtLeast(1f)),
+            onValueChange = { vm.seek(it.toDouble()) },
+            valueRange = 0f..vm.duration.toFloat().coerceAtLeast(1f),
+            modifier = Modifier.weight(1f),
+        )
+        Text(clock(vm.position) + "/" + clock(vm.duration), style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+fun VolumeRow(label: String, value: Float, onChange: (Float) -> Unit) {
+    Row(
+        Modifier.padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(label, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(end = 4.dp))
+        Slider(value = value, onValueChange = onChange, modifier = Modifier.weight(1f))
+    }
+}
+
+@Composable
 fun PreviewTab(vm: AppVm) {
+    var showDlg by remember { mutableStateOf(false) }
+    var txt by remember { mutableStateOf("") }
+    var err by remember { mutableStateOf<String?>(null) }
+
+    if (showDlg) {
+        val count = txt.lines().count { it.isNotBlank() }
+        AlertDialog(
+            onDismissRequest = { showDlg = false },
+            title = { Text("Thay toàn bộ lời") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Lời mới phải có đúng ${vm.lines.size} dòng (không tính dòng trống). " +
+                            "Thời gian giữ nguyên theo từng dòng; nếu số chữ trong dòng khác đi, các chữ được chia đều trong dòng đó.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedTextField(
+                        value = txt,
+                        onValueChange = {
+                            txt = it
+                            err = null
+                        },
+                        minLines = 6,
+                        maxLines = 12,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text("Đang có $count / ${vm.lines.size} dòng", style = MaterialTheme.typography.bodySmall)
+                    err?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val e = vm.replaceLyrics(txt)
+                    if (e == null) showDlg = false else err = e
+                }) { Text("Thay") }
+            },
+            dismissButton = { OutlinedButton(onClick = { showDlg = false }) { Text("Hủy") } },
+        )
+    }
+
     Column(Modifier.fillMaxSize()) {
         KaraokePreview(vm)
+        Transport(vm)
+        VolumeRow("Nhạc nền", vm.instrVol) { vm.setInstrVolume(it) }
+        VolumeRow("Vocal", vm.vocalVol) { vm.setVocalVolume(it) }
         Row(
-            Modifier.padding(horizontal = 12.dp),
+            Modifier.padding(horizontal = 12.dp).horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Button(onClick = { vm.togglePlay() }) { Text(if (vm.playing) "⏸" else "▶") }
-            Slider(
-                value = vm.position.toFloat(),
-                onValueChange = { vm.seek(it.toDouble()) },
-                valueRange = 0f..vm.duration.toFloat().coerceAtLeast(1f),
-                modifier = Modifier.weight(1f),
-            )
-            Text(clock(vm.position) + "/" + clock(vm.duration), style = MaterialTheme.typography.bodySmall)
-        }
-        Row(
-            Modifier.padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text("Nghe vocal", style = MaterialTheme.typography.bodySmall)
-            Slider(value = vm.vocalVol, onValueChange = { vm.setVocalVolume(it) }, modifier = Modifier.weight(1f))
-        }
-        Row(
-            Modifier.padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text("Dịch tất cả:", style = MaterialTheme.typography.bodySmall)
-            OutlinedButton(onClick = { vm.shiftAll(-0.1) }) { Text("−0.1s") }
-            OutlinedButton(onClick = { vm.shiftAll(0.1) }) { Text("+0.1s") }
+            OutlinedButton(onClick = { vm.shiftAll(-0.1) }) { Text("Tất cả −0.1s") }
+            OutlinedButton(onClick = { vm.shiftAll(0.1) }) { Text("Tất cả +0.1s") }
+            OutlinedButton(
+                onClick = {
+                    txt = vm.lines.joinToString("\n") { it.text }
+                    err = null
+                    showDlg = true
+                },
+                enabled = vm.lines.isNotEmpty(),
+            ) { Text("Thay lời") }
+            OutlinedButton(onClick = { vm.undo() }, enabled = vm.canUndo) { Text("Hoàn tác") }
         }
         if (vm.lines.isEmpty()) {
             Text(
@@ -356,6 +435,7 @@ fun PreviewTab(vm: AppVm) {
                         .background(if (sel) Color(0x3300C7FF) else Color.Transparent)
                         .clickable {
                             vm.selected = i
+                            vm.selWord = -1
                             vm.seek(l.start)
                         }
                         .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -373,6 +453,230 @@ fun PreviewTab(vm: AppVm) {
                     }
                 }
             }
+        }
+    }
+}
+
+// ============================================================ TAB CHỈNH CHỮ (timeline kéo thả)
+private class Hit(val l: Int, val w: Int, val mode: Int)
+
+private fun hitTest(vm: AppVm, x: Float, pps: Float, edge: Float): Hit? {
+    val vs = vm.viewStart
+    for ((li, ln) in vm.lines.withIndex()) {
+        for ((wi, wd) in ln.words.withIndex()) {
+            val x1 = ((wd.start - vs) * pps).toFloat()
+            val x2 = ((wd.end - vs) * pps).toFloat()
+            val z = minOf(edge, (x2 - x1) / 3f)
+            if (Math.abs(x - x1) <= z) return Hit(li, wi, 1)
+            if (Math.abs(x - x2) <= z) return Hit(li, wi, 2)
+            if (x in x1..x2) return Hit(li, wi, 0)
+        }
+    }
+    return null
+}
+
+@Composable
+fun TimelineTab(vm: AppVm) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        KaraokePreview(vm)
+        Transport(vm)
+        if (vm.lines.isEmpty()) {
+            Text(
+                "Chưa có dữ liệu. Hãy khớp lời bằng AI ở tab Nhập liệu trước.",
+                modifier = Modifier.padding(16.dp),
+            )
+        } else {
+            WordTimeline(vm)
+            WordControls(vm)
+        }
+    }
+}
+
+@Composable
+fun WordTimeline(vm: AppVm) {
+    val tm = rememberTextMeasurer()
+    val density = LocalDensity.current
+    var ppsDp by remember { mutableFloatStateOf(140f) }
+    val rulerH = 22.dp
+    val waveH = 60.dp
+    val laneH = 56.dp
+
+    Column {
+        Row(
+            Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("Thu phóng", style = MaterialTheme.typography.bodySmall)
+            OutlinedButton(onClick = { ppsDp = (ppsDp / 1.4f).coerceAtLeast(30f) }) { Text("−") }
+            OutlinedButton(onClick = { ppsDp = (ppsDp * 1.4f).coerceAtMost(800f) }) { Text("+") }
+            OutlinedButton(onClick = { vm.undo() }, enabled = vm.canUndo) { Text("Hoàn tác") }
+        }
+        BoxWithConstraints(
+            Modifier
+                .fillMaxWidth()
+                .height(rulerH + waveH + laneH)
+                .background(Color(0xFF14141A)),
+        ) {
+            val wPx = with(density) { maxWidth.toPx() }
+            val pps = with(density) { ppsDp.dp.toPx() }
+            val ppsState = rememberUpdatedState(pps)
+            val wState = rememberUpdatedState(wPx)
+            val edgePx = with(density) { 24.dp.toPx() }
+            val rulerPx = with(density) { rulerH.toPx() }
+            val wavePx = with(density) { waveH.toPx() }
+            val lanePx = with(density) { laneH.toPx() }
+            val laneTop = rulerPx + wavePx
+            val drag = remember { intArrayOf(-1, -1, -1) }
+
+            // timeline tự cuộn theo vạch phát khi đang nghe
+            LaunchedEffect(Unit) {
+                snapshotFlow { vm.position }.collect { pos ->
+                    if (vm.playing) {
+                        val vis = wState.value / ppsState.value
+                        if (pos < vm.viewStart || pos > vm.viewStart + vis * 0.85) {
+                            vm.viewStart = maxOf(0.0, pos - vis * 0.1)
+                        }
+                    }
+                }
+            }
+
+            Canvas(
+                Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        detectTapGestures { off ->
+                            val p = ppsState.value
+                            val hit = if (off.y > laneTop) hitTest(vm, off.x, p, edgePx) else null
+                            if (hit != null) {
+                                vm.selected = hit.l
+                                vm.selWord = hit.w
+                                vm.seek(vm.lines[hit.l].words[hit.w].start)
+                            } else {
+                                vm.seek((vm.viewStart + off.x / p).coerceIn(0.0, vm.duration))
+                            }
+                        }
+                    }
+                    .pointerInput(Unit) {
+                        detectHorizontalDragGestures(
+                            onDragStart = { off ->
+                                val hit = if (off.y > laneTop) hitTest(vm, off.x, ppsState.value, edgePx) else null
+                                if (hit != null) {
+                                    drag[0] = hit.l
+                                    drag[1] = hit.w
+                                    drag[2] = hit.mode
+                                    vm.pushUndo()
+                                    vm.selected = hit.l
+                                    vm.selWord = hit.w
+                                } else {
+                                    drag[0] = -1
+                                }
+                            },
+                            onDragEnd = { drag[0] = -1 },
+                            onDragCancel = { drag[0] = -1 },
+                            onHorizontalDrag = { change, amount ->
+                                change.consume()
+                                val p = ppsState.value
+                                if (drag[0] >= 0) {
+                                    vm.dragWord(drag[0], drag[1], drag[2], (amount / p).toDouble())
+                                } else {
+                                    vm.viewStart = maxOf(0.0, vm.viewStart - amount / p)
+                                }
+                            },
+                        )
+                    },
+            ) {
+                val vs = vm.viewStart
+                val w = size.width
+                // thước thời gian
+                val every = if (pps >= 70f) 1 else if (pps >= 30f) 5 else 10
+                for (sec in floor(vs).toInt()..ceil(vs + w / pps).toInt()) {
+                    val x = ((sec - vs) * pps).toFloat()
+                    drawLine(Color(0xFF444455), Offset(x, 0f), Offset(x, rulerPx), 1f)
+                    if (sec >= 0 && sec % every == 0) {
+                        drawText(
+                            tm, clock(sec.toDouble()), Offset(x + 3f, 0f),
+                            style = TextStyle(color = Color.Gray, fontSize = 10.sp),
+                        )
+                    }
+                }
+                // sóng âm vocal
+                val pk = vm.peaks
+                if (pk != null) {
+                    val mid = rulerPx + wavePx / 2
+                    var x = 0f
+                    while (x < w) {
+                        val i = ((vs + x / pps) * 100).toInt()
+                        if (i >= 0 && i < pk.size) {
+                            val a = pk[i] * wavePx / 2 * 0.95f
+                            drawLine(Color(0xFF3B82F6), Offset(x, mid - a), Offset(x, mid + a), 2f)
+                        }
+                        x += 2f
+                    }
+                }
+                // các chữ
+                for ((li, ln) in vm.lines.withIndex()) {
+                    for ((wi, wd) in ln.words.withIndex()) {
+                        val x1 = ((wd.start - vs) * pps).toFloat()
+                        val x2 = ((wd.end - vs) * pps).toFloat()
+                        if (x2 < 0f || x1 > w) continue
+                        val sel = li == vm.selected && wi == vm.selWord
+                        val base = if (li % 2 == 0) Color(0xFF7C3AED) else Color(0xFF0EA5E9)
+                        val col = if (sel) Color(0xFFFFD400) else base.copy(alpha = if (li == vm.selected) 1f else 0.7f)
+                        val bw = maxOf(x2 - x1, 3f)
+                        drawRoundRect(col, Offset(x1, laneTop + 4f), Size(bw, lanePx - 8f), CornerRadius(8f, 8f))
+                        drawRect(Color.White.copy(alpha = 0.85f), Offset(x1, laneTop + 12f), Size(3f, lanePx - 24f))
+                        drawRect(Color.White.copy(alpha = 0.85f), Offset(x1 + bw - 3f, laneTop + 12f), Size(3f, lanePx - 24f))
+                        if (bw > 26f) {
+                            clipRect(x1, laneTop, x1 + bw, laneTop + lanePx) {
+                                drawText(
+                                    tm, wd.text, Offset(x1 + 8f, laneTop + lanePx / 2 - 9f),
+                                    style = TextStyle(color = if (sel) Color.Black else Color.White, fontSize = 12.sp),
+                                    maxLines = 1, softWrap = false,
+                                )
+                            }
+                        }
+                    }
+                }
+                // vạch đang phát
+                val px = ((vm.position - vs) * pps).toFloat()
+                drawLine(Color.Red, Offset(px, 0f), Offset(px, size.height), 3f)
+            }
+        }
+    }
+}
+
+@Composable
+fun WordControls(vm: AppVm) {
+    val l = vm.selected
+    val w = vm.selWord
+    val word = vm.lines.getOrNull(l)?.words?.getOrNull(w)
+    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { vm.selectWordStep(-1) }) { Text("◀ Chữ trước") }
+            OutlinedButton(onClick = { vm.selectWordStep(1) }) { Text("Chữ sau ▶") }
+        }
+        if (word == null) {
+            Text(
+                "Chạm một chữ để chọn. Kéo thân chữ để dời, kéo mép trái/phải (vạch trắng) để đổi độ dài. " +
+                    "Kéo vùng trống để cuộn timeline, chạm vùng trống để tua tới đó.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        } else {
+            Text("Chữ: \"${word.text}\"   ${ts(word.start)} → ${ts(word.end)}", style = MaterialTheme.typography.titleSmall)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { vm.nudgeWord(l, w, -0.01, 0.0) }) { Text("Đầu −10ms") }
+                OutlinedButton(onClick = { vm.nudgeWord(l, w, 0.01, 0.0) }) { Text("Đầu +10ms") }
+                OutlinedButton(onClick = { vm.nudgeWord(l, w, 0.0, -0.01) }) { Text("Cuối −10ms") }
+                OutlinedButton(onClick = { vm.nudgeWord(l, w, 0.0, 0.01) }) { Text("Cuối +10ms") }
+            }
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { vm.nudgeWord(l, w, -0.01, -0.01) }) { Text("Dời −10ms") }
+                OutlinedButton(onClick = { vm.nudgeWord(l, w, 0.01, 0.01) }) { Text("Dời +10ms") }
+                OutlinedButton(onClick = { vm.nudgeWord(l, w, vm.position - word.start, 0.0) }) { Text("Đầu = lúc này") }
+                OutlinedButton(onClick = { vm.nudgeWord(l, w, 0.0, vm.position - word.end) }) { Text("Cuối = lúc này") }
+            }
+            Button(onClick = { vm.playFrom(word.start - 0.8) }) { Text("▶ Nghe từ chữ này") }
         }
     }
 }
